@@ -1,0 +1,80 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(set = 0, binding = 1) buffer Velocities { vec4 velocities[]; };
+layout(set = 0, binding = 2) readonly buffer Densities { vec2 densities[]; }; // unused, keeps bindings aligned with pressure layout
+layout(set = 0, binding = 3) readonly buffer Keys { uint keys[]; };
+layout(set = 0, binding = 4) readonly buffer Offsets { uint offsets[]; };
+
+layout(push_constant) uniform Params
+{
+    float smoothingRadius;
+    float viscosityStrength;
+    float deltaTime;
+} pc;
+
+vec3 cell_from_pos(vec3 p, float radius) { return floor(p / radius); }
+
+uint hash3D(ivec3 cell, uint maxKey)
+{
+    const uint h1 = 15823u;
+    const uint h2 = 9737333u;
+    const uint h3 = 440817757u;
+    uint x = uint(cell.x);
+    uint y = uint(cell.y);
+    uint z = uint(cell.z);
+    uint h = x * h1 ^ y * h2 ^ z * h3;
+    return h % maxKey;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= positions.length()) return;
+    vec3 pos = positions[i].xyz;
+    vec3 vel = velocities[i].xyz;
+    ivec3 origin = ivec3(cell_from_pos(pos, pc.smoothingRadius));
+    float r = pc.smoothingRadius;
+    float r2 = r * r;
+    vec3 visc = vec3(0.0);
+    int neighbourCount = 0;
+
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                ivec3 cell = origin + ivec3(dx, dy, dz);
+                uint h = hash3D(cell, uint(keys.length()));
+                uint start = offsets[h];
+                uint idx = start;
+                while (idx < keys.length() && keys[idx] == h)
+                {
+                    if (idx == i) { idx++; continue; }
+                    vec3 npos = positions[idx].xyz;
+                    vec3 d = npos - pos;
+                    float dist2 = dot(d, d);
+                    if (dist2 < r2)
+                    {
+                        float dist = sqrt(dist2);
+                        vec3 nvel = velocities[idx].xyz;
+                        // Simple XSPH-like weight
+                        float w = 1.0 - (dist / r);
+                        visc += (nvel - vel) * max(w, 0.0);
+                        neighbourCount++;
+                    }
+                    idx++;
+                }
+            }
+        }
+    }
+
+    if (neighbourCount > 0)
+    {
+        float invN = 1.0 / float(neighbourCount);
+        velocities[i].xyz += visc * invN * pc.viscosityStrength * pc.deltaTime;
+    }
+}

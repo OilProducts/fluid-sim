@@ -1,0 +1,130 @@
+#version 450
+
+// Pressure integration using densities and neighbours
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(set = 0, binding = 1) buffer Velocities { vec4 velocities[]; };
+layout(set = 0, binding = 2) readonly buffer Densities { vec2 densities[]; };
+layout(set = 0, binding = 3) readonly buffer Keys { uint keys[]; };
+layout(set = 0, binding = 4) readonly buffer Offsets { uint offsets[]; };
+
+layout(push_constant) uniform Params
+{
+    float smoothingRadius;
+    float targetDensity;
+    float pressureMultiplier;
+    float nearPressureMultiplier;
+    float deltaTime;
+    float collisionDamping;
+    float K_SpikyPow2Grad;
+    float K_SpikyPow3Grad;
+} pc;
+
+vec3 cell_from_pos(vec3 p, float radius)
+{
+    return floor(p / radius);
+}
+
+uint hash3D(ivec3 cell, uint maxKey)
+{
+    const uint h1 = 15823u;
+    const uint h2 = 9737333u;
+    const uint h3 = 440817757u;
+    uint x = uint(cell.x);
+    uint y = uint(cell.y);
+    uint z = uint(cell.z);
+    uint h = x * h1 ^ y * h2 ^ z * h3;
+    return h % maxKey;
+}
+
+float derivative_spiky_pow2(float dst, float radius, float K)
+{
+    if (dst <= radius)
+    {
+        float v = radius - dst;
+        return -v * K;
+    }
+    return 0.0;
+}
+
+float derivative_spiky_pow3(float dst, float radius, float K)
+{
+    if (dst <= radius)
+    {
+        float v = radius - dst;
+        return -v * v * K;
+    }
+    return 0.0;
+}
+
+float pressure_from_density(float density)
+{
+    return (density - pc.targetDensity) * pc.pressureMultiplier;
+}
+
+float near_pressure_from_density(float nearDensity)
+{
+    return nearDensity * pc.nearPressureMultiplier;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= positions.length()) return;
+    vec3 pos = positions[i].xyz;
+    vec3 vel = velocities[i].xyz;
+    float density = densities[i].x;
+    float nearDensity = densities[i].y;
+    float pressure = pressure_from_density(density);
+    float nearPressure = near_pressure_from_density(nearDensity);
+
+    ivec3 originCell = ivec3(cell_from_pos(pos, pc.smoothingRadius));
+    float r = pc.smoothingRadius;
+    float r2 = r * r;
+    vec3 pressureForce = vec3(0.0);
+
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                ivec3 cell = originCell + ivec3(dx, dy, dz);
+                uint h = hash3D(cell, uint(keys.length()));
+                uint start = offsets[h];
+                uint idx = start;
+                while (idx < keys.length() && keys[idx] == h)
+                {
+                    if (idx == i)
+                    {
+                        idx++;
+                        continue;
+                    }
+                    vec3 npos = positions[idx].xyz;
+                    vec3 d = npos - pos;
+                    float dist2 = dot(d, d);
+                    if (dist2 < r2)
+                    {
+                        float dist = sqrt(dist2);
+                        float densityNeighbour = densities[idx].x;
+                        float nearDensityNeighbour = densities[idx].y;
+                        float neighbourPressure = pressure_from_density(densityNeighbour);
+                        float neighbourPressureNear = near_pressure_from_density(nearDensityNeighbour);
+                        float sharedPressure = (pressure + neighbourPressure) * 0.5;
+                        float sharedNear = (nearPressure + neighbourPressureNear) * 0.5;
+
+                        vec3 dir = dist > 0 ? d / dist : vec3(0.0, 1.0, 0.0);
+                        pressureForce += dir * derivative_spiky_pow2(dist, r, pc.K_SpikyPow2Grad) * (sharedPressure / max(0.0001, densityNeighbour));
+                        pressureForce += dir * derivative_spiky_pow3(dist, r, pc.K_SpikyPow3Grad) * (sharedNear / max(0.0001, nearDensityNeighbour));
+                    }
+                    idx++;
+                }
+            }
+        }
+    }
+
+    vec3 velNew = vel + pressureForce * pc.deltaTime;
+    velocities[i] = vec4(velNew, 0.0);
+}

@@ -1,0 +1,101 @@
+#version 450
+
+// Density kernel using sorted positions, hash keys, and offsets
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(set = 0, binding = 1) readonly buffer Keys { uint keys[]; };
+layout(set = 0, binding = 2) readonly buffer Offsets { uint offsets[]; };
+layout(set = 0, binding = 3) writeonly buffer Densities { vec2 densities[]; }; // density, near-density
+
+layout(push_constant) uniform Params
+{
+    float smoothingRadius;
+    float K_SpikyPow2;
+    float K_SpikyPow3;
+} pc;
+
+vec3 cell_from_pos(vec3 p, float radius)
+{
+    return floor(p / radius);
+}
+
+uint hash3D(ivec3 cell, uint maxKey)
+{
+    const uint h1 = 15823u;
+    const uint h2 = 9737333u;
+    const uint h3 = 440817757u;
+    uint x = uint(cell.x);
+    uint y = uint(cell.y);
+    uint z = uint(cell.z);
+    uint h = x * h1 ^ y * h2 ^ z * h3;
+    return h % maxKey;
+}
+
+float density_kernel_spiky_pow2(float dst, float radius, float K)
+{
+    if (dst < radius)
+    {
+        float v = radius - dst;
+        return v * v * K;
+    }
+    return 0.0;
+}
+
+float density_kernel_spiky_pow3(float dst, float radius, float K)
+{
+    if (dst < radius)
+    {
+        float v = radius - dst;
+        return v * v * v * K;
+    }
+    return 0.0;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= positions.length()) return;
+    vec3 pos = positions[i].xyz;
+    ivec3 originCell = ivec3(cell_from_pos(pos, pc.smoothingRadius));
+    float r = pc.smoothingRadius;
+    float r2 = r * r;
+    float density = 0.0;
+    float nearDensity = 0.0;
+
+    // iterate neighbour cells (3x3x3)
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                ivec3 cell = originCell + ivec3(dx, dy, dz);
+                uint h = hash3D(cell, uint(keys.length()));
+                uint start = offsets[h];
+                uint idx = start;
+                while (idx < keys.length() && keys[idx] == h)
+                {
+                    if (idx == i)
+                    {
+                        idx++;
+                        continue;
+                    }
+                    vec3 npos = positions[idx].xyz;
+                    vec3 d = npos - pos;
+                    float dist2 = dot(d, d);
+                    if (dist2 < r2)
+                    {
+                        float dist = sqrt(dist2);
+                        density += density_kernel_spiky_pow2(dist, r, pc.K_SpikyPow2);
+                        nearDensity += density_kernel_spiky_pow3(dist, r, pc.K_SpikyPow3);
+                    }
+                    idx++;
+                }
+            }
+        }
+    }
+
+    densities[i] = vec2(density, nearDensity);
+}

@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(set = 0, binding = 1) writeonly buffer Keys { uint keys[]; };
+
+layout(push_constant) uniform Params
+{
+    float cellSize;
+    uint maxKey;
+} pc;
+
+uint hash3D(ivec3 cell)
+{
+    // Simple multiplicative hash, then modulo maxKey
+    const uint h1 = 15823u;
+    const uint h2 = 9737333u;
+    const uint h3 = 440817757u;
+    uint x = uint(cell.x);
+    uint y = uint(cell.y);
+    uint z = uint(cell.z);
+    uint h = x * h1 ^ y * h2 ^ z * h3;
+    return h % pc.maxKey;
+}
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= positions.length()) return;
+    vec3 p = positions[idx].xyz;
+    ivec3 cell = ivec3(floor(p / pc.cellSize));
+    keys[idx] = hash3D(cell);
+}

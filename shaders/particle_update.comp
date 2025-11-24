@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Positions
+{
+    vec4 positions[];
+};
+
+layout(set = 0, binding = 1) buffer Velocities
+{
+    vec4 velocities[];
+};
+
+layout(push_constant) uniform SimConsts
+{
+    float dt;
+    float gravity;
+    float bounds;
+} pc;
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= positions.length()) return;
+    positions[idx].xyz += velocities[idx].xyz * pc.dt;
+    velocities[idx].y += pc.gravity * pc.dt;
+
+    // Simple bounds collision with damping
+    float halfB = pc.bounds * 0.5;
+    vec3 p = positions[idx].xyz;
+    vec3 v = velocities[idx].xyz;
+    const float damp = 0.8;
+    if (p.x > halfB) { p.x = halfB; v.x *= -damp; }
+    if (p.x < -halfB) { p.x = -halfB; v.x *= -damp; }
+    if (p.y > halfB) { p.y = halfB; v.y *= -damp; }
+    if (p.y < -halfB) { p.y = -halfB; v.y *= -damp; }
+    if (p.z > halfB) { p.z = halfB; v.z *= -damp; }
+    if (p.z < -halfB) { p.z = -halfB; v.z *= -damp; }
+
+    positions[idx].xyz = p;
+    velocities[idx].xyz = v;
+}

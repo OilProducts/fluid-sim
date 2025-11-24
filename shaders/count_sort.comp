@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InputItems { uint inputItems[]; };
+layout(set = 0, binding = 1) buffer InputKeys { uint inputKeys[]; };
+layout(set = 0, binding = 2) buffer SortedItems { uint sortedItems[]; };
+layout(set = 0, binding = 3) buffer SortedKeys { uint sortedKeys[]; };
+layout(set = 0, binding = 4) buffer Counts { uint counts[]; };
+layout(set = 0, binding = 5) buffer Offsets { uint offsets[]; };
+
+layout(push_constant) uniform Params
+{
+    uint numInputs;
+    uint pass; // 0=clear,1=count,2=scatter,3=copy
+} pc;
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (pc.pass == 0)
+    {
+        if (idx >= pc.numInputs) return;
+        counts[idx] = 0;
+        inputItems[idx] = idx;
+    }
+    else if (pc.pass == 1)
+    {
+        if (idx >= pc.numInputs) return;
+        uint key = inputKeys[idx];
+        atomicAdd(counts[key], 1);
+    }
+    else if (pc.pass == 2)
+    {
+        if (idx >= pc.numInputs) return;
+        uint key = inputKeys[idx];
+    uint sortedIndex = atomicAdd(counts[key], 1);
+        sortedItems[sortedIndex] = inputItems[idx];
+        sortedKeys[sortedIndex] = key;
+    }
+    else if (pc.pass == 3)
+    {
+        if (idx >= pc.numInputs) return;
+        inputItems[idx] = sortedItems[idx];
+        inputKeys[idx] = sortedKeys[idx];
+    }
+}

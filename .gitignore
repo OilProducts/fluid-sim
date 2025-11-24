@@ -1,0 +1,47 @@
+# Build output
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+build.ninja
+*.ninja
+compile_commands.json
+Testing/
+_deps/
+CMakeUserPresets.json
+
+# Compiled objects
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.lib
+*.exp
+*.pdb
+*.idb
+
+# Shader binaries
+*.spv
+
+# Logs and runtime settings
+*.log
+imgui.ini
+*.cache
+.cache/
+
+# Editor/OS files
+*.swp
+*.swo
+*.tmp
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,82 @@
+#version 450
+
+// Parallel prefix sum (exclusive scan) on uints
+// This is a port of ScanTest.compute
+
+// Note: using subgroup size 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Elements { uint elements[]; };
+layout(set = 0, binding = 1) buffer GroupSums { uint groupSums[]; };
+
+layout(push_constant) uniform Params
+{
+    uint itemCount;
+    uint pass; // 0=block scan, 1=block combine
+} pc;
+
+shared uint Temp[512]; // 2 * GROUP_SIZE
+
+void main()
+{
+    const uint threadLocal = gl_LocalInvocationID.x;
+    const uint group = gl_WorkGroupID.x;
+    const uint threadGlobal = gl_GlobalInvocationID.x;
+
+    uint localA = threadLocal * 2 + 0;
+    uint localB = threadLocal * 2 + 1;
+    uint globalA = threadGlobal * 2 + 0;
+    uint globalB = threadGlobal * 2 + 1;
+
+    if (pc.pass == 0)
+    {
+        bool hasA = globalA < pc.itemCount;
+        bool hasB = globalB < pc.itemCount;
+        Temp[localA] = hasA ? elements[globalA] : 0;
+        Temp[localB] = hasB ? elements[globalB] : 0;
+
+        uint offset = 1;
+        uint numActiveThreads;
+        for (numActiveThreads = 256; numActiveThreads > 0; numActiveThreads /= 2)
+        {
+            barrier();
+            if (threadLocal < numActiveThreads)
+            {
+                uint indexA = offset * (localA + 1) - 1;
+                uint indexB = offset * (localB + 1) - 1;
+                Temp[indexB] = Temp[indexA] + Temp[indexB];
+            }
+            offset *= 2;
+        }
+
+        if (threadLocal == 0)
+        {
+            groupSums[group] = Temp[511]; // ITEMS_PER_GROUP-1
+            Temp[511] = 0;
+        }
+
+        for (numActiveThreads = 1; numActiveThreads <= 256; numActiveThreads *= 2)
+        {
+            barrier();
+            offset /= 2;
+            if (threadLocal < numActiveThreads)
+            {
+                uint indexA = offset * (localA + 1) - 1;
+                uint indexB = offset * (localB + 1) - 1;
+                uint sum = Temp[indexA] + Temp[indexB];
+                Temp[indexA] = Temp[indexB];
+                Temp[indexB] = sum;
+            }
+        }
+        barrier();
+        if (hasA) elements[globalA] = Temp[localA];
+        if (hasB) elements[globalB] = Temp[localB];
+    }
+    else if (pc.pass == 1)
+    {
+        uint globalA2 = threadGlobal * 2 + 0;
+        uint globalB2 = threadGlobal * 2 + 1;
+        if (globalA2 < pc.itemCount) elements[globalA2] += groupSums[group];
+        if (globalB2 < pc.itemCount) elements[globalB2] += groupSums[group];
+    }
+}
