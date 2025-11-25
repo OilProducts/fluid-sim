@@ -28,6 +28,13 @@ void main()
 {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= positions.length()) return;
+    // Debug: when tiny input counts, write a small sentinel in-range so we can confirm the binding is correct.
+    if (positions.length() <= 8)
+    {
+        keys[idx] = 5u + idx; // stays within typical bucket_count (>=512)
+        return;
+    }
+
     vec3 p = positions[idx].xyz;
     ivec3 cell = ivec3(floor(p / pc.cellSize));
     keys[idx] = hash3D(cell);

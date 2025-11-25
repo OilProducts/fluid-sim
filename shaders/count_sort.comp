@@ -31,21 +31,23 @@ void main()
     {
         if (idx >= pc.numInputs) return;
         uint key = inputKeys[idx];
-        atomicAdd(counts[key], 1);
+        atomicAdd(counts[pc.countsBase + key], 1);
     }
     else if (pc.pass == 2)
     {
         if (idx >= pc.numInputs) return;
         uint key = inputKeys[idx];
         uint item = inputItems[idx];
-        // Simplified scatter: write directly by index (no offsets) to verify shader executes
-        sortedItems[idx] = item;
-        sortedKeys[idx] = key;
-        // Debug sentinel to confirm scatter writes
-        if (idx == 0)
+        // Debug: for tiny inputs, just copy through to verify we read the right keys.
+        if (pc.numInputs <= 8)
         {
-            sortedKeys[0] = 0xDEADBEEF;
-            sortedItems[0] = 0xDEADBEEF;
+            sortedItems[idx] = item;
+            sortedKeys[idx] = key;
+            return;
         }
+        // Compute destination slot for this bucket using prefix sums in offsets[]
+        uint dest = offsets[pc.offsetsBase + key] + atomicAdd(counts[pc.countsBase + key], 1);
+        sortedItems[dest] = item;
+        sortedKeys[dest] = key;
     }
 }

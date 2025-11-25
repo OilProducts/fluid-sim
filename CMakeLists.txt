@@ -61,6 +61,8 @@ add_executable(fluid_sim_vulkan
     src/main.cpp
     src/app.cpp
     src/vulkan_context.cpp
+    src/buffer_utils.cpp
+    src/pipeline_builder.cpp
     src/imgui_layer.cpp
 )
 

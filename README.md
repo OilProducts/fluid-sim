@@ -17,6 +17,14 @@ Standalone Vulkan + SDL3 port of the Fluid-Sim demos (with optional Dear ImGui f
 - Initial scaffolding: SDL window + Vulkan context setup with a basic render loop clearing the swapchain.
 - Next steps: port compute pipelines, particle data, and billboard rendering; wire ImGui controls and demo presets to match Unity scenes.
 
+## Refactor plan
+
+- Split responsibilities into focused units: instance/device selection, swapchain (views/render pass/framebuffers/command buffers/sync), descriptors, buffers/spawn/reset, pipelines (graphics + compute builder helper), simulation dispatch sequencing, ImGui layer, and debug logging.
+- Enforce lifetime boundaries: swapchain resources recreate on resize; simulation resources (buffers/descriptor pool/sets/pipelines) stay alive; paired `create/destroy` for each unit.
+- Add shared helpers: buffer creation/initialization (or VMA), shader module loading, and a reusable compute-pipeline builder to remove duplicated boilerplate.
+- Shrink `record_command_buffer` by delegating each compute/render stage to small functions in a simulation module, clarifying barriers and push constants.
+- Introduce RAII-ish wrappers for Vulkan handles where practical to prevent leaks and double-destroys during iterative changes.
+
 ## Controls
 
 - `Esc` / window close: quit.

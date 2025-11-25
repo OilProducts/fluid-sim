@@ -25,6 +25,23 @@ struct SwapchainSupportDetails
     std::vector<VkPresentModeKHR> present_modes;
 };
 
+struct SwapchainResources
+{
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    VkFormat image_format{};
+    VkExtent2D extent{};
+    std::vector<VkImage> images;
+    std::vector<VkImageView> image_views;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    std::vector<VkFramebuffer> framebuffers;
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> command_buffers;
+    VkSemaphore image_available = VK_NULL_HANDLE;
+    VkSemaphore render_finished = VK_NULL_HANDLE;
+    VkFence in_flight = VK_NULL_HANDLE;
+    bool framebuffer_resized = false;
+};
+
 class ImGuiLayer;
 class VulkanContext
 {
@@ -59,17 +76,17 @@ public:
     float& sim_bounds() { return sim_bounds_; }
     float& sim_max_speed() { return sim_max_speed_; }
     float& sim_time_scale() { return sim_time_scale_; }
-    uint32_t swapchain_image_count() const { return static_cast<uint32_t>(swapchain_images_.size()); }
-    VkRenderPass render_pass() const { return render_pass_; }
-    VkFormat swapchain_image_format() const { return swapchain_image_format_; }
-    VkCommandPool command_pool() const { return command_pool_; }
+    uint32_t swapchain_image_count() const { return static_cast<uint32_t>(swapchain_.images.size()); }
+    VkRenderPass render_pass() const { return swapchain_.render_pass; }
+    VkFormat swapchain_image_format() const { return swapchain_.image_format; }
+    VkCommandPool command_pool() const { return swapchain_.command_pool; }
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical_device() const { return physical_device_; }
     VkDevice device() const { return device_; }
     VkQueue graphics_queue() const { return graphics_queue_; }
     uint32_t graphics_queue_family_index() const { return graphics_queue_family_index_; }
     bool imgui_initialized() const { return imgui_initialized_; }
-    VkExtent2D swapchain_extent() const { return swapchain_extent_; }
+    VkExtent2D swapchain_extent() const { return swapchain_.extent; }
     uint32_t particle_count() const { return particle_count_; }
     void set_camera(const float* view_proj_4x4, const std::array<float, 3>& cam_right, const std::array<float, 3>& cam_up, float point_scale);
     void set_imgui_layer(ImGuiLayer* layer) { imgui_layer_ptr_ = layer; }
@@ -139,12 +156,7 @@ private:
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     VkQueue present_queue_ = VK_NULL_HANDLE;
     uint32_t graphics_queue_family_index_ = 0;
-    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
-    VkFormat swapchain_image_format_{};
-    VkExtent2D swapchain_extent_{};
-    std::vector<VkImage> swapchain_images_;
-    std::vector<VkImageView> swapchain_image_views_;
-    VkRenderPass render_pass_ = VK_NULL_HANDLE;
+    SwapchainResources swapchain_;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline graphics_pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_pipeline_layout_ = VK_NULL_HANDLE;
@@ -255,9 +267,6 @@ private:
     bool imgui_initialized_ = false;
     VkDescriptorPool imgui_pool_ = VK_NULL_HANDLE;
     ImGuiLayer* imgui_layer_ptr_ = nullptr;
-    std::vector<VkFramebuffer> swapchain_framebuffers_;
-    VkCommandPool command_pool_ = VK_NULL_HANDLE;
-    std::vector<VkCommandBuffer> command_buffers_;
     bool debug_log_particles_ = false;
     bool debug_log_truncate_next_ = false;
     float debug_log_time_remaining_ = 0.0f;
@@ -265,9 +274,4 @@ private:
     std::string debug_log_path_ = "particle_debug.log";
     bool debug_log_buffers_ = true;
 
-    VkSemaphore image_available_semaphore_ = VK_NULL_HANDLE;
-    VkSemaphore render_finished_semaphore_ = VK_NULL_HANDLE;
-    VkFence in_flight_fence_ = VK_NULL_HANDLE;
-
-    bool framebuffer_resized_ = false;
 };

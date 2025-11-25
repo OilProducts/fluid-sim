@@ -8,12 +8,14 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <fstream>
 #include <filesystem>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <fstream>
 
+#include "pipeline_builder.h"
+#include "buffer_utils.h"
 #if FLUID_HAS_IMGUI
 #include <imgui.h>
 #include <backends/imgui_impl_sdl3.h>
@@ -24,20 +26,6 @@
 namespace
 {
 const std::vector<const char*> kDeviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-
-std::vector<char> read_file(const std::string& filename)
-{
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-    if (!file)
-    {
-        return {};
-    }
-    size_t file_size = static_cast<size_t>(file.tellg());
-    std::vector<char> buffer(file_size);
-    file.seekg(0);
-    file.read(buffer.data(), file_size);
-    return buffer;
-}
 }
 
 bool VulkanContext::init(SDL_Window* window)
@@ -94,34 +82,6 @@ void VulkanContext::cleanup()
     cleanup_swapchain();
     destroy_particle_resources();
     destroy_imgui();
-
-    if (command_pool_ != VK_NULL_HANDLE && !command_buffers_.empty())
-    {
-        vkFreeCommandBuffers(device_, command_pool_, static_cast<uint32_t>(command_buffers_.size()), command_buffers_.data());
-        command_buffers_.clear();
-    }
-
-    if (command_pool_ != VK_NULL_HANDLE)
-    {
-        vkDestroyCommandPool(device_, command_pool_, nullptr);
-        command_pool_ = VK_NULL_HANDLE;
-    }
-
-    if (image_available_semaphore_ != VK_NULL_HANDLE)
-    {
-        vkDestroySemaphore(device_, image_available_semaphore_, nullptr);
-        image_available_semaphore_ = VK_NULL_HANDLE;
-    }
-    if (render_finished_semaphore_ != VK_NULL_HANDLE)
-    {
-        vkDestroySemaphore(device_, render_finished_semaphore_, nullptr);
-        render_finished_semaphore_ = VK_NULL_HANDLE;
-    }
-    if (in_flight_fence_ != VK_NULL_HANDLE)
-    {
-        vkDestroyFence(device_, in_flight_fence_, nullptr);
-        in_flight_fence_ = VK_NULL_HANDLE;
-    }
 
     if (device_ != VK_NULL_HANDLE)
     {
@@ -208,7 +168,7 @@ void VulkanContext::cleanup()
 
 void VulkanContext::on_resize(uint32_t /*width*/, uint32_t /*height*/)
 {
-    framebuffer_resized_ = true;
+    swapchain_.framebuffer_resized = true;
 }
 
 bool VulkanContext::create_instance()
@@ -479,32 +439,32 @@ bool VulkanContext::create_swapchain()
     create_info.clipped = VK_TRUE;
     create_info.oldSwapchain = VK_NULL_HANDLE;
 
-    if (vkCreateSwapchainKHR(device_, &create_info, nullptr, &swapchain_) != VK_SUCCESS)
+    if (vkCreateSwapchainKHR(device_, &create_info, nullptr, &swapchain_.swapchain) != VK_SUCCESS)
     {
         std::cerr << "vkCreateSwapchainKHR failed.\n";
         return false;
     }
 
-    vkGetSwapchainImagesKHR(device_, swapchain_, &image_count, nullptr);
-    swapchain_images_.resize(image_count);
-    vkGetSwapchainImagesKHR(device_, swapchain_, &image_count, swapchain_images_.data());
+    vkGetSwapchainImagesKHR(device_, swapchain_.swapchain, &image_count, nullptr);
+    swapchain_.images.resize(image_count);
+    vkGetSwapchainImagesKHR(device_, swapchain_.swapchain, &image_count, swapchain_.images.data());
 
-    swapchain_image_format_ = surface_format.format;
-    swapchain_extent_ = extent;
+    swapchain_.image_format = surface_format.format;
+    swapchain_.extent = extent;
     return true;
 }
 
 bool VulkanContext::create_image_views()
 {
-    swapchain_image_views_.resize(swapchain_images_.size());
+    swapchain_.image_views.resize(swapchain_.images.size());
 
-    for (size_t i = 0; i < swapchain_images_.size(); ++i)
+    for (size_t i = 0; i < swapchain_.images.size(); ++i)
     {
         VkImageViewCreateInfo view_info{};
         view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        view_info.image = swapchain_images_[i];
+        view_info.image = swapchain_.images[i];
         view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        view_info.format = swapchain_image_format_;
+        view_info.format = swapchain_.image_format;
         view_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
         view_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
         view_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -515,7 +475,7 @@ bool VulkanContext::create_image_views()
         view_info.subresourceRange.baseArrayLayer = 0;
         view_info.subresourceRange.layerCount = 1;
 
-        if (vkCreateImageView(device_, &view_info, nullptr, &swapchain_image_views_[i]) != VK_SUCCESS)
+        if (vkCreateImageView(device_, &view_info, nullptr, &swapchain_.image_views[i]) != VK_SUCCESS)
         {
             std::cerr << "vkCreateImageView failed\n";
             return false;
@@ -527,7 +487,7 @@ bool VulkanContext::create_image_views()
 bool VulkanContext::create_render_pass()
 {
     VkAttachmentDescription color_attachment{};
-    color_attachment.format = swapchain_image_format_;
+    color_attachment.format = swapchain_.image_format;
     color_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
     color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -562,7 +522,7 @@ bool VulkanContext::create_render_pass()
     render_pass_info.dependencyCount = 1;
     render_pass_info.pDependencies = &dependency;
 
-    if (vkCreateRenderPass(device_, &render_pass_info, nullptr, &render_pass_) != VK_SUCCESS)
+    if (vkCreateRenderPass(device_, &render_pass_info, nullptr, &swapchain_.render_pass) != VK_SUCCESS)
     {
         std::cerr << "vkCreateRenderPass failed.\n";
         return false;
@@ -596,7 +556,6 @@ bool VulkanContext::create_descriptor_set_layout()
         return false;
     }
 
-    // Count sort layout
     VkDescriptorSetLayoutBinding cs_bindings[6]{};
     cs_bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; // InputItems
     cs_bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; // InputKeys
@@ -681,17 +640,7 @@ bool VulkanContext::create_descriptor_set_layout()
 
 uint32_t VulkanContext::find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags properties) const
 {
-    VkPhysicalDeviceMemoryProperties mem_properties;
-    vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_properties);
-
-    for (uint32_t i = 0; i < mem_properties.memoryTypeCount; ++i)
-    {
-        if ((type_filter & (1u << i)) && (mem_properties.memoryTypes[i].propertyFlags & properties) == properties)
-        {
-            return i;
-        }
-    }
-    return UINT32_MAX;
+    return buffer_util::find_memory_type(physical_device_, type_filter, properties);
 }
 
 bool VulkanContext::create_particle_buffer(uint32_t count)
@@ -713,39 +662,14 @@ bool VulkanContext::create_particle_buffer(uint32_t count)
     spawn_config_.total_count = static_cast<int>(count);
     VkDeviceSize buffer_size = sizeof(float) * 4 * particle_count_; // vec4 per particle
 
-    VkBufferCreateInfo buffer_info{};
-    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer_info.size = buffer_size;
-    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    if (vkCreateBuffer(device_, &buffer_info, nullptr, &particle_buffer_) != VK_SUCCESS)
+    if (!buffer_util::create_buffer(device_, physical_device_, buffer_size,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    particle_buffer_, particle_buffer_memory_))
     {
         std::cerr << "Failed to create particle buffer.\n";
         return false;
     }
-
-    VkMemoryRequirements mem_requirements;
-    vkGetBufferMemoryRequirements(device_, particle_buffer_, &mem_requirements);
-
-    VkMemoryAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize = mem_requirements.size;
-    alloc_info.memoryTypeIndex = find_memory_type(mem_requirements.memoryTypeBits,
-                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (alloc_info.memoryTypeIndex == UINT32_MAX)
-    {
-        std::cerr << "No suitable memory type for particle buffer.\n";
-        return false;
-    }
-
-    if (vkAllocateMemory(device_, &alloc_info, nullptr, &particle_buffer_memory_) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to allocate particle buffer memory.\n";
-        return false;
-    }
-
-    vkBindBufferMemory(device_, particle_buffer_, particle_buffer_memory_, 0);
 
     // Populate with a jittered cube distribution centered at origin.
     std::vector<float> data;
@@ -770,39 +694,14 @@ bool VulkanContext::create_quad_vertex_buffer()
     };
     VkDeviceSize buffer_size = sizeof(quad);
 
-    VkBufferCreateInfo buffer_info{};
-    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer_info.size = buffer_size;
-    buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    if (vkCreateBuffer(device_, &buffer_info, nullptr, &quad_vertex_buffer_) != VK_SUCCESS)
+    if (!buffer_util::create_buffer(device_, physical_device_, buffer_size,
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    quad_vertex_buffer_, quad_vertex_memory_))
     {
         std::cerr << "Failed to create quad vertex buffer.\n";
         return false;
     }
-
-    VkMemoryRequirements mem_requirements;
-    vkGetBufferMemoryRequirements(device_, quad_vertex_buffer_, &mem_requirements);
-
-    VkMemoryAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize = mem_requirements.size;
-    alloc_info.memoryTypeIndex = find_memory_type(mem_requirements.memoryTypeBits,
-                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (alloc_info.memoryTypeIndex == UINT32_MAX)
-    {
-        std::cerr << "No suitable memory type for quad buffer.\n";
-        return false;
-    }
-
-    if (vkAllocateMemory(device_, &alloc_info, nullptr, &quad_vertex_memory_) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to allocate quad buffer memory.\n";
-        return false;
-    }
-
-    vkBindBufferMemory(device_, quad_vertex_buffer_, quad_vertex_memory_, 0);
 
     void* mapped = nullptr;
     vkMapMemory(device_, quad_vertex_memory_, 0, buffer_size, 0, &mapped);
@@ -1071,21 +970,10 @@ bool VulkanContext::create_particle_resources()
     }
     // Density buffer
     VkDeviceSize density_size = sizeof(float) * 2 * particle_count_;
-    VkBufferCreateInfo density_info{};
-    density_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    density_info.size = density_size;
-    density_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    density_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device_, &density_info, nullptr, &density_buffer_) != VK_SUCCESS) return false;
-    VkMemoryRequirements density_req{};
-    vkGetBufferMemoryRequirements(device_, density_buffer_, &density_req);
-    VkMemoryAllocateInfo density_alloc{};
-    density_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    density_alloc.allocationSize = density_req.size;
-    density_alloc.memoryTypeIndex = find_memory_type(density_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (density_alloc.memoryTypeIndex == UINT32_MAX) return false;
-    if (vkAllocateMemory(device_, &density_alloc, nullptr, &density_memory_) != VK_SUCCESS) return false;
-    vkBindBufferMemory(device_, density_buffer_, density_memory_, 0);
+    if (!buffer_util::create_buffer(device_, physical_device_, density_size,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    density_buffer_, density_memory_)) return false;
     if (!create_quad_vertex_buffer()) return false;
     if (!create_descriptor_pool_and_set()) return false;
     if (!create_sort_descriptor_sets()) return false;
@@ -1247,39 +1135,14 @@ bool VulkanContext::create_velocity_buffer(uint32_t count)
 {
     VkDeviceSize buffer_size = sizeof(float) * 4 * count;
 
-    VkBufferCreateInfo buffer_info{};
-    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer_info.size = buffer_size;
-    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    if (vkCreateBuffer(device_, &buffer_info, nullptr, &velocity_buffer_) != VK_SUCCESS)
+    if (!buffer_util::create_buffer(device_, physical_device_, buffer_size,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    velocity_buffer_, velocity_buffer_memory_))
     {
         std::cerr << "Failed to create velocity buffer.\n";
         return false;
     }
-
-    VkMemoryRequirements mem_requirements;
-    vkGetBufferMemoryRequirements(device_, velocity_buffer_, &mem_requirements);
-
-    VkMemoryAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize = mem_requirements.size;
-    alloc_info.memoryTypeIndex = find_memory_type(mem_requirements.memoryTypeBits,
-                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (alloc_info.memoryTypeIndex == UINT32_MAX)
-    {
-        std::cerr << "No suitable memory type for velocity buffer.\n";
-        return false;
-    }
-
-    if (vkAllocateMemory(device_, &alloc_info, nullptr, &velocity_buffer_memory_) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to allocate velocity buffer memory.\n";
-        return false;
-    }
-
-    vkBindBufferMemory(device_, velocity_buffer_, velocity_buffer_memory_, 0);
 
     // Initialize to zero velocities
     std::vector<float> zeros(count * 4, 0.0f);
@@ -1293,22 +1156,13 @@ bool VulkanContext::create_velocity_buffer(uint32_t count)
 bool VulkanContext::create_hash_buffer(uint32_t count)
 {
     VkDeviceSize buffer_size = sizeof(uint32_t) * count;
-    VkBufferCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = buffer_size;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device_, &info, nullptr, &hash_keys_buffer_) != VK_SUCCESS) return false;
-
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(device_, hash_keys_buffer_, &req);
-    VkMemoryAllocateInfo alloc{};
-    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (alloc.memoryTypeIndex == UINT32_MAX) return false;
-    if (vkAllocateMemory(device_, &alloc, nullptr, &hash_keys_memory_) != VK_SUCCESS) return false;
-    vkBindBufferMemory(device_, hash_keys_buffer_, hash_keys_memory_, 0);
+    if (!buffer_util::create_buffer(device_, physical_device_, buffer_size,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    hash_keys_buffer_, hash_keys_memory_))
+    {
+        return false;
+    }
     // init zeros
     std::vector<uint32_t> zeros(count, 0);
     void* mapped = nullptr;
@@ -1320,37 +1174,20 @@ bool VulkanContext::create_hash_buffer(uint32_t count)
 
 bool VulkanContext::create_sort_buffers(uint32_t count)
 {
-    auto make_buf = [&](VkBuffer& buf, VkDeviceMemory& mem, VkDeviceSize size) -> bool {
-        VkBufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = size;
-        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (vkCreateBuffer(device_, &info, nullptr, &buf) != VK_SUCCESS) return false;
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device_, buf, &req);
-        VkMemoryAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        alloc.allocationSize = req.size;
-        alloc.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (alloc.memoryTypeIndex == UINT32_MAX) return false;
-        if (vkAllocateMemory(device_, &alloc, nullptr, &mem) != VK_SUCCESS) return false;
-        vkBindBufferMemory(device_, buf, mem, 0);
-        return true;
-    };
-
     VkDeviceSize bucketSize = sizeof(uint32_t) * bucket_count_;
     VkDeviceSize particleSize = sizeof(uint32_t) * count;
-    if (!make_buf(counts_buffer_, counts_memory_, bucketSize)) return false;
-    if (!make_buf(offsets_buffer_, offsets_memory_, bucketSize)) return false;
-    if (!make_buf(sorted_keys_buffer_, sorted_keys_memory_, particleSize)) return false;
-    if (!make_buf(sorted_indices_buffer_, sorted_indices_memory_, particleSize)) return false;
-    if (!make_buf(index_buffer_, index_memory_, particleSize)) return false;
+    VkBufferUsageFlags sort_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkMemoryPropertyFlags props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buffer_util::create_buffer(device_, physical_device_, bucketSize, sort_usage, props, counts_buffer_, counts_memory_)) return false;
+    if (!buffer_util::create_buffer(device_, physical_device_, bucketSize, sort_usage, props, offsets_buffer_, offsets_memory_)) return false;
+    if (!buffer_util::create_buffer(device_, physical_device_, particleSize, sort_usage, props, sorted_keys_buffer_, sorted_keys_memory_)) return false;
+    if (!buffer_util::create_buffer(device_, physical_device_, particleSize, sort_usage, props, sorted_indices_buffer_, sorted_indices_memory_)) return false;
+    if (!buffer_util::create_buffer(device_, physical_device_, particleSize, sort_usage, props, index_buffer_, index_memory_)) return false;
 
     // group sums sized to ceil(bucket_count_ / (2*256))
     uint32_t groups = (bucket_count_ + 512 - 1) / 512;
     VkDeviceSize groupSize = sizeof(uint32_t) * groups;
-    if (!make_buf(scan_group_sums_buffer_, scan_group_sums_memory_, groupSize)) return false;
+    if (!buffer_util::create_buffer(device_, physical_device_, groupSize, sort_usage, props, scan_group_sums_buffer_, scan_group_sums_memory_)) return false;
 
     // init index buffer with 0..n-1
     std::vector<uint32_t> indices(count);
@@ -1366,27 +1203,14 @@ bool VulkanContext::create_sort_buffers(uint32_t count)
 bool VulkanContext::create_reorder_buffers(uint32_t count)
 {
     VkDeviceSize bufSize = sizeof(float) * 4 * count;
-    auto make_buf = [&](VkBuffer& buf, VkDeviceMemory& mem) -> bool {
-        VkBufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = bufSize;
-        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (vkCreateBuffer(device_, &info, nullptr, &buf) != VK_SUCCESS) return false;
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device_, buf, &req);
-        VkMemoryAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        alloc.allocationSize = req.size;
-        alloc.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (alloc.memoryTypeIndex == UINT32_MAX) return false;
-        if (vkAllocateMemory(device_, &alloc, nullptr, &mem) != VK_SUCCESS) return false;
-        vkBindBufferMemory(device_, buf, mem, 0);
-        return true;
-    };
-
-    return make_buf(reordered_positions_buffer_, reordered_positions_memory_) &&
-           make_buf(reordered_velocities_buffer_, reordered_velocities_memory_);
+    return buffer_util::create_buffer(device_, physical_device_, bufSize,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      reordered_positions_buffer_, reordered_positions_memory_) &&
+           buffer_util::create_buffer(device_, physical_device_, bufSize,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      reordered_velocities_buffer_, reordered_velocities_memory_);
 }
 
 void VulkanContext::animate_particles(float time_seconds)
@@ -1476,7 +1300,7 @@ bool VulkanContext::init_imgui(SDL_Window* window)
     info.MinImageCount = swapchain_image_count();
     info.ImageCount = swapchain_image_count();
     info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    info.RenderPass = render_pass_;
+    info.RenderPass = swapchain_.render_pass;
 
     if (!ImGui_ImplVulkan_Init(&info))
     {
@@ -1536,8 +1360,8 @@ void VulkanContext::reset_simulation()
         }
     };
 
-    clear_buffer(counts_memory_, sizeof(uint32_t) * particle_count_);
-    clear_buffer(offsets_memory_, sizeof(uint32_t) * particle_count_);
+    clear_buffer(counts_memory_, sizeof(uint32_t) * bucket_count_);
+    clear_buffer(offsets_memory_, sizeof(uint32_t) * bucket_count_);
     clear_buffer(sorted_keys_memory_, sizeof(uint32_t) * particle_count_);
     clear_buffer(sorted_indices_memory_, sizeof(uint32_t) * particle_count_);
     clear_buffer(hash_keys_memory_, sizeof(uint32_t) * particle_count_);
@@ -1625,8 +1449,8 @@ bool VulkanContext::create_graphics_pipeline()
 #define FLUID_SHADER_DIR ""
 #endif
     std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto vert_code = read_file((shader_dir / "particles.vert.spv").string());
-    auto frag_code = read_file((shader_dir / "particles.frag.spv").string());
+    auto vert_code = shader_util::read_file((shader_dir / "particles.vert.spv").string());
+    auto frag_code = shader_util::read_file((shader_dir / "particles.frag.spv").string());
 
     if (vert_code.empty() || frag_code.empty())
     {
@@ -1635,11 +1459,8 @@ bool VulkanContext::create_graphics_pipeline()
     }
 
     auto create_module = [&](const std::vector<char>& code, VkShaderModule& out) -> bool {
-        VkShaderModuleCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        info.codeSize = code.size();
-        info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-        return vkCreateShaderModule(device_, &info, nullptr, &out) == VK_SUCCESS;
+        out = shader_util::create_shader_module(device_, code);
+        return out != VK_NULL_HANDLE;
     };
 
     VkShaderModule vert_module = VK_NULL_HANDLE;
@@ -1691,14 +1512,14 @@ bool VulkanContext::create_graphics_pipeline()
     VkViewport viewport{};
     viewport.x = 0.0f;
     viewport.y = 0.0f;
-    viewport.width = static_cast<float>(swapchain_extent_.width);
-    viewport.height = static_cast<float>(swapchain_extent_.height);
+    viewport.width = static_cast<float>(swapchain_.extent.width);
+    viewport.height = static_cast<float>(swapchain_.extent.height);
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
 
     VkRect2D scissor{};
     scissor.offset = {0, 0};
-    scissor.extent = swapchain_extent_;
+    scissor.extent = swapchain_.extent;
 
     VkPipelineViewportStateCreateInfo viewport_state{};
     viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -1764,7 +1585,7 @@ bool VulkanContext::create_graphics_pipeline()
     pipeline_info.pDepthStencilState = nullptr;
     pipeline_info.pColorBlendState = &color_blending;
     pipeline_info.layout = pipeline_layout_;
-    pipeline_info.renderPass = render_pass_;
+    pipeline_info.renderPass = swapchain_.render_pass;
     pipeline_info.subpass = 0;
 
     if (vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &graphics_pipeline_) != VK_SUCCESS)
@@ -1784,584 +1605,62 @@ bool VulkanContext::create_graphics_pipeline()
 
 bool VulkanContext::create_compute_pipeline()
 {
-    // Compute shader to update positions/velocities
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto comp_code = read_file((shader_dir / "particle_update.comp.spv").string());
-    if (comp_code.empty())
-    {
-        std::cerr << "Failed to load compute shader SPIR-V from " << shader_dir << "\n";
-        return false;
-    }
-
-    VkShaderModule comp_module = VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = comp_code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(comp_code.data());
-    if (vkCreateShaderModule(device_, &info, nullptr, &comp_module) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to create compute shader module.\n";
-        return false;
-    }
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = comp_module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 3; // dt, gravity, bounds
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &descriptor_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &compute_pipeline_layout_) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to create compute pipeline layout.\n";
-        vkDestroyShaderModule(device_, comp_module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipeline_info{};
-    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipeline_info.stage = stage;
-    pipeline_info.layout = compute_pipeline_layout_;
-
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &compute_pipeline_) != VK_SUCCESS)
-    {
-        std::cerr << "Failed to create compute pipeline.\n";
-        vkDestroyShaderModule(device_, comp_module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, comp_module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "particle_update.comp.spv", descriptor_set_layout_, sizeof(float) * 3, compute_pipeline_layout_, compute_pipeline_);
 }
 
 bool VulkanContext::create_reorder_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "reorder.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &reorder_set_layout_;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &reorder_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = reorder_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &reorder_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "reorder.comp.spv", reorder_set_layout_, 0, reorder_pipeline_layout_, reorder_pipeline_);
 }
 
 bool VulkanContext::create_reorder_vel_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "reorder_vel.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &reorder_vel_set_layout_;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &reorder_vel_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = reorder_vel_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &reorder_vel_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "reorder_vel.comp.spv", reorder_vel_set_layout_, 0, reorder_vel_pipeline_layout_, reorder_vel_pipeline_);
 }
 bool VulkanContext::create_count_sort_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "count_sort.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(uint32_t) * 5;
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &count_sort_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &count_sort_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = count_sort_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &count_sort_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "count_sort.comp.spv", count_sort_set_layout_, sizeof(uint32_t) * 5, count_sort_pipeline_layout_, count_sort_pipeline_);
 }
 
 bool VulkanContext::create_scan_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "scan.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(uint32_t) * 2;
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &scan_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &scan_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = scan_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &scan_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "scan.comp.spv", scan_set_layout_, sizeof(uint32_t) * 2, scan_pipeline_layout_, scan_pipeline_);
 }
 
 bool VulkanContext::create_hash_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "hash_keys.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) + sizeof(uint32_t);
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &hash_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &hash_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = hash_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &hash_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "hash_keys.comp.spv", hash_set_layout_, sizeof(float) + sizeof(uint32_t), hash_pipeline_layout_, hash_pipeline_);
 }
 
 bool VulkanContext::create_density_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "density.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 3 + sizeof(uint32_t); // smoothingRadius, K2, K3, maxKey
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &density_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &density_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = density_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &density_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "density.comp.spv", density_set_layout_, static_cast<uint32_t>(sizeof(float) * 3 + sizeof(uint32_t)), density_pipeline_layout_, density_pipeline_);
 }
 
 bool VulkanContext::create_pressure_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "pressure.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 8 + sizeof(uint32_t); // params pack + maxKey
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &pressure_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &pressure_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = pressure_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &pressure_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "pressure.comp.spv", pressure_set_layout_, static_cast<uint32_t>(sizeof(float) * 8 + sizeof(uint32_t)), pressure_pipeline_layout_, pressure_pipeline_);
 }
 
 bool VulkanContext::create_external_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "external_forces.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 2; // dt, gravity
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &descriptor_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &external_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = external_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &external_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "external_forces.comp.spv", descriptor_set_layout_, sizeof(float) * 2, external_pipeline_layout_, external_pipeline_);
 }
 
 bool VulkanContext::create_viscosity_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "viscosity.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 3 + sizeof(uint32_t); // smoothingRadius, viscosityStrength, dt, maxKey
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &pressure_set_layout_; // positions/vel/keys/offsets
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &viscosity_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = viscosity_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &viscosity_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "viscosity.comp.spv", pressure_set_layout_, static_cast<uint32_t>(sizeof(float) * 3 + sizeof(uint32_t)), viscosity_pipeline_layout_, viscosity_pipeline_);
 }
 
 bool VulkanContext::create_copyback_vel_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "copyback_vel.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
     // Reuse the same layout as the reorder velocity pipeline (bindings: velIn, sortedIdx, velOut)
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = reorder_vel_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &copyback_vel_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline_with_layout(device_, shader_util::shader_root(), "copyback_vel.comp.spv", reorder_vel_pipeline_layout_, copyback_vel_pipeline_);
 }
 
 bool VulkanContext::create_integrate_pipeline()
 {
-    std::filesystem::path shader_dir = std::filesystem::path(FLUID_SHADER_DIR);
-    auto code = read_file((shader_dir / "integrate.comp.spv").string());
-    if (code.empty()) return false;
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule module;
-    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return false;
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-
-    VkPushConstantRange push{};
-    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push.offset = 0;
-    push.size = sizeof(float) * 4; // dt, bounds, damping, maxSpeed
-
-    VkPipelineLayoutCreateInfo layout_info{};
-    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
-    layout_info.pSetLayouts = &descriptor_set_layout_;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device_, &layout_info, nullptr, &integrate_pipeline_layout_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    VkComputePipelineCreateInfo pipe{};
-    pipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipe.stage = stage;
-    pipe.layout = integrate_pipeline_layout_;
-    if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &integrate_pipeline_) != VK_SUCCESS)
-    {
-        vkDestroyShaderModule(device_, module, nullptr);
-        return false;
-    }
-
-    vkDestroyShaderModule(device_, module, nullptr);
-    return true;
+    return shader_util::build_compute_pipeline(device_, shader_util::shader_root(), "integrate.comp.spv", descriptor_set_layout_, sizeof(float) * 4, integrate_pipeline_layout_, integrate_pipeline_);
 }
 void VulkanContext::destroy_pipeline()
 {
@@ -2385,6 +1684,61 @@ void VulkanContext::destroy_pipeline()
         vkDestroyPipelineLayout(device_, compute_pipeline_layout_, nullptr);
         compute_pipeline_layout_ = VK_NULL_HANDLE;
     }
+    if (reorder_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, reorder_pipeline_, nullptr);
+        reorder_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (reorder_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, reorder_pipeline_layout_, nullptr);
+        reorder_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (reorder_vel_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, reorder_vel_pipeline_, nullptr);
+        reorder_vel_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (copyback_vel_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, copyback_vel_pipeline_, nullptr);
+        copyback_vel_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (reorder_vel_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, reorder_vel_pipeline_layout_, nullptr);
+        reorder_vel_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (count_sort_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, count_sort_pipeline_, nullptr);
+        count_sort_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (count_sort_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, count_sort_pipeline_layout_, nullptr);
+        count_sort_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (scan_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, scan_pipeline_, nullptr);
+        scan_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (scan_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, scan_pipeline_layout_, nullptr);
+        scan_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (hash_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, hash_pipeline_, nullptr);
+        hash_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (hash_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, hash_pipeline_layout_, nullptr);
+        hash_pipeline_layout_ = VK_NULL_HANDLE;
+    }
     if (density_pipeline_ != VK_NULL_HANDLE)
     {
         vkDestroyPipeline(device_, density_pipeline_, nullptr);
@@ -2400,35 +1754,60 @@ void VulkanContext::destroy_pipeline()
         vkDestroyPipeline(device_, pressure_pipeline_, nullptr);
         pressure_pipeline_ = VK_NULL_HANDLE;
     }
-    if (copyback_vel_pipeline_ != VK_NULL_HANDLE)
-    {
-        vkDestroyPipeline(device_, copyback_vel_pipeline_, nullptr);
-        copyback_vel_pipeline_ = VK_NULL_HANDLE;
-    }
     if (pressure_pipeline_layout_ != VK_NULL_HANDLE)
     {
         vkDestroyPipelineLayout(device_, pressure_pipeline_layout_, nullptr);
         pressure_pipeline_layout_ = VK_NULL_HANDLE;
     }
+    if (external_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, external_pipeline_, nullptr);
+        external_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (external_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, external_pipeline_layout_, nullptr);
+        external_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (viscosity_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, viscosity_pipeline_, nullptr);
+        viscosity_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (viscosity_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, viscosity_pipeline_layout_, nullptr);
+        viscosity_pipeline_layout_ = VK_NULL_HANDLE;
+    }
+    if (integrate_pipeline_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device_, integrate_pipeline_, nullptr);
+        integrate_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (integrate_pipeline_layout_ != VK_NULL_HANDLE)
+    {
+        vkDestroyPipelineLayout(device_, integrate_pipeline_layout_, nullptr);
+        integrate_pipeline_layout_ = VK_NULL_HANDLE;
+    }
 }
 
 bool VulkanContext::create_framebuffers()
 {
-    swapchain_framebuffers_.resize(swapchain_image_views_.size());
-    for (size_t i = 0; i < swapchain_image_views_.size(); ++i)
+    swapchain_.framebuffers.resize(swapchain_.image_views.size());
+    for (size_t i = 0; i < swapchain_.image_views.size(); ++i)
     {
-        VkImageView attachments[] = {swapchain_image_views_[i]};
+        VkImageView attachments[] = {swapchain_.image_views[i]};
 
         VkFramebufferCreateInfo fb_info{};
         fb_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        fb_info.renderPass = render_pass_;
+        fb_info.renderPass = swapchain_.render_pass;
         fb_info.attachmentCount = 1;
         fb_info.pAttachments = attachments;
-        fb_info.width = swapchain_extent_.width;
-        fb_info.height = swapchain_extent_.height;
+        fb_info.width = swapchain_.extent.width;
+        fb_info.height = swapchain_.extent.height;
         fb_info.layers = 1;
 
-        if (vkCreateFramebuffer(device_, &fb_info, nullptr, &swapchain_framebuffers_[i]) != VK_SUCCESS)
+        if (vkCreateFramebuffer(device_, &fb_info, nullptr, &swapchain_.framebuffers[i]) != VK_SUCCESS)
         {
             std::cerr << "vkCreateFramebuffer failed.\n";
             return false;
@@ -2446,7 +1825,7 @@ bool VulkanContext::create_command_pool()
     pool_info.queueFamilyIndex = indices.graphics_family.value();
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
-    if (vkCreateCommandPool(device_, &pool_info, nullptr, &command_pool_) != VK_SUCCESS)
+    if (vkCreateCommandPool(device_, &pool_info, nullptr, &swapchain_.command_pool) != VK_SUCCESS)
     {
         std::cerr << "vkCreateCommandPool failed.\n";
         return false;
@@ -2456,18 +1835,18 @@ bool VulkanContext::create_command_pool()
 
 bool VulkanContext::create_command_buffers()
 {
-    if (command_buffers_.size() != swapchain_framebuffers_.size())
+    if (swapchain_.command_buffers.size() != swapchain_.framebuffers.size())
     {
-        command_buffers_.resize(swapchain_framebuffers_.size());
+        swapchain_.command_buffers.resize(swapchain_.framebuffers.size());
     }
 
     VkCommandBufferAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = command_pool_;
+    alloc_info.commandPool = swapchain_.command_pool;
     alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = static_cast<uint32_t>(command_buffers_.size());
+    alloc_info.commandBufferCount = static_cast<uint32_t>(swapchain_.command_buffers.size());
 
-    if (vkAllocateCommandBuffers(device_, &alloc_info, command_buffers_.data()) != VK_SUCCESS)
+    if (vkAllocateCommandBuffers(device_, &alloc_info, swapchain_.command_buffers.data()) != VK_SUCCESS)
     {
         std::cerr << "vkAllocateCommandBuffers failed.\n";
         return false;
@@ -2485,9 +1864,9 @@ bool VulkanContext::create_sync_objects()
     fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
 
-    if (vkCreateSemaphore(device_, &semaphore_info, nullptr, &image_available_semaphore_) != VK_SUCCESS ||
-        vkCreateSemaphore(device_, &semaphore_info, nullptr, &render_finished_semaphore_) != VK_SUCCESS ||
-        vkCreateFence(device_, &fence_info, nullptr, &in_flight_fence_) != VK_SUCCESS)
+    if (vkCreateSemaphore(device_, &semaphore_info, nullptr, &swapchain_.image_available) != VK_SUCCESS ||
+        vkCreateSemaphore(device_, &semaphore_info, nullptr, &swapchain_.render_finished) != VK_SUCCESS ||
+        vkCreateFence(device_, &fence_info, nullptr, &swapchain_.in_flight) != VK_SUCCESS)
     {
         std::cerr << "Failed to create sync objects.\n";
         return false;
@@ -2505,10 +1884,10 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
 
     VkRenderPassBeginInfo render_pass_info{};
     render_pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    render_pass_info.renderPass = render_pass_;
-    render_pass_info.framebuffer = swapchain_framebuffers_[image_index];
+    render_pass_info.renderPass = swapchain_.render_pass;
+    render_pass_info.framebuffer = swapchain_.framebuffers[image_index];
     render_pass_info.renderArea.offset = {0, 0};
-    render_pass_info.renderArea.extent = swapchain_extent_;
+    render_pass_info.renderArea.extent = swapchain_.extent;
 
     VkClearValue clear_value{};
     clear_value.color = clear_color;
@@ -2846,14 +2225,15 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
 void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta_time, ImDrawData* imgui_draw, float real_delta_time, bool log_this_frame)
 {
     float log_dt = (log_this_frame && real_delta_time > 0.0f) ? real_delta_time : -1.0f;
-    vkWaitForFences(device_, 1, &in_flight_fence_, VK_TRUE, UINT64_MAX);
-    vkResetFences(device_, 1, &in_flight_fence_);
+    vkWaitForFences(device_, 1, &swapchain_.in_flight, VK_TRUE, UINT64_MAX);
+    vkResetFences(device_, 1, &swapchain_.in_flight);
 
     if (log_dt > 0.0f && debug_log_particles_ && debug_log_time_remaining_ > 0.0f && particle_count_ <= 2 && delta_time > 0.0f)
     {
         debug_log_time_remaining_ = std::max(0.0f, debug_log_time_remaining_ - log_dt);
         debug_log_elapsed_ += log_dt;
-        std::ios_base::openmode mode = debug_log_truncate_next_ ? std::ios::trunc : std::ios::app;
+        bool first_log = debug_log_truncate_next_;
+        std::ios_base::openmode mode = first_log ? std::ios::trunc : std::ios::app;
         debug_log_truncate_next_ = false;
         std::ofstream log(debug_log_path_, mode);
         if (!log)
@@ -2863,7 +2243,7 @@ void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta
         }
         else
         {
-            if (debug_log_truncate_next_)
+            if (first_log)
             {
                 // Initialize sorted buffers with a CPU sentinel to verify visibility
                 auto write_sentinel = [&](VkDeviceMemory mem) {
@@ -2951,6 +2331,29 @@ void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta
                 dump_bucket(offsets_memory_, "[offsets_at_key1]", keyB);
                 dump_bucket(counts_memory_, "[counts_at_key0]", keyA);
                 dump_bucket(counts_memory_, "[counts_at_key1]", keyB);
+                // Dump a few non-zero buckets to see where counts/offsets were written
+                auto dump_nonzero = [&](VkDeviceMemory mem, const char* label, uint32_t max_items) {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(device_, mem, 0, bucket_count_ * sizeof(uint32_t), 0, &mapped) == VK_SUCCESS)
+                    {
+                        const uint32_t* u = static_cast<const uint32_t*>(mapped);
+                        log << label;
+                        uint32_t printed = 0;
+                        for (uint32_t i = 0; i < bucket_count_ && printed < max_items; ++i)
+                        {
+                            if (u[i] != 0)
+                            {
+                                log << (printed == 0 ? " " : ", ") << i << ":" << u[i];
+                                printed++;
+                            }
+                        }
+                        if (printed == 0) log << " (none)";
+                        log << "\n";
+                        vkUnmapMemory(device_, mem);
+                    }
+                };
+                dump_nonzero(counts_memory_, "[counts_nonzero]", 8);
+                dump_nonzero(offsets_memory_, "[offsets_nonzero]", 8);
             }
             log << "---\n";
         }
@@ -2961,7 +2364,7 @@ void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta
     }
 
     uint32_t image_index = 0;
-    VkResult acquire = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, image_available_semaphore_, VK_NULL_HANDLE, &image_index);
+    VkResult acquire = vkAcquireNextImageKHR(device_, swapchain_.swapchain, UINT64_MAX, swapchain_.image_available, VK_NULL_HANDLE, &image_index);
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR)
     {
         recreate_swapchain();
@@ -2973,21 +2376,21 @@ void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta
         return;
     }
 
-    vkResetCommandBuffer(command_buffers_[image_index], 0);
-    record_command_buffer(command_buffers_[image_index], image_index, clear_color, delta_time, imgui_draw);
+    vkResetCommandBuffer(swapchain_.command_buffers[image_index], 0);
+    record_command_buffer(swapchain_.command_buffers[image_index], image_index, clear_color, delta_time, imgui_draw);
 
     VkPipelineStageFlags wait_stages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
     VkSubmitInfo submit_info{};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.waitSemaphoreCount = 1;
-    submit_info.pWaitSemaphores = &image_available_semaphore_;
+    submit_info.pWaitSemaphores = &swapchain_.image_available;
     submit_info.pWaitDstStageMask = wait_stages;
     submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &command_buffers_[image_index];
+    submit_info.pCommandBuffers = &swapchain_.command_buffers[image_index];
     submit_info.signalSemaphoreCount = 1;
-    submit_info.pSignalSemaphores = &render_finished_semaphore_;
+    submit_info.pSignalSemaphores = &swapchain_.render_finished;
 
-    if (vkQueueSubmit(graphics_queue_, 1, &submit_info, in_flight_fence_) != VK_SUCCESS)
+    if (vkQueueSubmit(graphics_queue_, 1, &submit_info, swapchain_.in_flight) != VK_SUCCESS)
     {
         std::cerr << "vkQueueSubmit failed.\n";
         return;
@@ -2996,15 +2399,15 @@ void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta
     VkPresentInfoKHR present_info{};
     present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present_info.waitSemaphoreCount = 1;
-    present_info.pWaitSemaphores = &render_finished_semaphore_;
+    present_info.pWaitSemaphores = &swapchain_.render_finished;
     present_info.swapchainCount = 1;
-    present_info.pSwapchains = &swapchain_;
+    present_info.pSwapchains = &swapchain_.swapchain;
     present_info.pImageIndices = &image_index;
 
     VkResult present = vkQueuePresentKHR(present_queue_, &present_info);
-    if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR || framebuffer_resized_)
+    if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR || swapchain_.framebuffer_resized)
     {
-        framebuffer_resized_ = false;
+        swapchain_.framebuffer_resized = false;
         recreate_swapchain();
     }
     else if (present != VK_SUCCESS)
@@ -3021,47 +2424,56 @@ void VulkanContext::cleanup_swapchain()
         imgui_layer_ptr_->on_swapchain_cleanup();
     }
 #endif
-    for (auto fb : swapchain_framebuffers_)
+    for (auto fb : swapchain_.framebuffers)
     {
         vkDestroyFramebuffer(device_, fb, nullptr);
     }
-    swapchain_framebuffers_.clear();
+    swapchain_.framebuffers.clear();
 
-    if (!command_buffers_.empty() && command_pool_ != VK_NULL_HANDLE)
+    if (!swapchain_.command_buffers.empty() && swapchain_.command_pool != VK_NULL_HANDLE)
     {
-        vkFreeCommandBuffers(device_, command_pool_, static_cast<uint32_t>(command_buffers_.size()), command_buffers_.data());
-        command_buffers_.clear();
+        vkFreeCommandBuffers(device_, swapchain_.command_pool, static_cast<uint32_t>(swapchain_.command_buffers.size()), swapchain_.command_buffers.data());
+        swapchain_.command_buffers.clear();
+    }
+    if (swapchain_.command_pool != VK_NULL_HANDLE)
+    {
+        vkDestroyCommandPool(device_, swapchain_.command_pool, nullptr);
+        swapchain_.command_pool = VK_NULL_HANDLE;
+    }
+    if (swapchain_.image_available != VK_NULL_HANDLE)
+    {
+        vkDestroySemaphore(device_, swapchain_.image_available, nullptr);
+        swapchain_.image_available = VK_NULL_HANDLE;
+    }
+    if (swapchain_.render_finished != VK_NULL_HANDLE)
+    {
+        vkDestroySemaphore(device_, swapchain_.render_finished, nullptr);
+        swapchain_.render_finished = VK_NULL_HANDLE;
+    }
+    if (swapchain_.in_flight != VK_NULL_HANDLE)
+    {
+        vkDestroyFence(device_, swapchain_.in_flight, nullptr);
+        swapchain_.in_flight = VK_NULL_HANDLE;
     }
 
-    if (render_pass_ != VK_NULL_HANDLE)
+    if (swapchain_.render_pass != VK_NULL_HANDLE)
     {
-        vkDestroyRenderPass(device_, render_pass_, nullptr);
-        render_pass_ = VK_NULL_HANDLE;
+        vkDestroyRenderPass(device_, swapchain_.render_pass, nullptr);
+        swapchain_.render_pass = VK_NULL_HANDLE;
     }
 
     destroy_pipeline();
 
-    if (descriptor_set_layout_ != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorSetLayout(device_, descriptor_set_layout_, nullptr);
-        descriptor_set_layout_ = VK_NULL_HANDLE;
-    }
-    if (descriptor_pool_ != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
-        descriptor_pool_ = VK_NULL_HANDLE;
-    }
-
-    for (auto view : swapchain_image_views_)
+    for (auto view : swapchain_.image_views)
     {
         vkDestroyImageView(device_, view, nullptr);
     }
-    swapchain_image_views_.clear();
+    swapchain_.image_views.clear();
 
-    if (swapchain_ != VK_NULL_HANDLE)
+    if (swapchain_.swapchain != VK_NULL_HANDLE)
     {
-        vkDestroySwapchainKHR(device_, swapchain_, nullptr);
-        swapchain_ = VK_NULL_HANDLE;
+        vkDestroySwapchainKHR(device_, swapchain_.swapchain, nullptr);
+        swapchain_.swapchain = VK_NULL_HANDLE;
     }
 }
 
@@ -3096,8 +2508,11 @@ void VulkanContext::recreate_swapchain()
     create_integrate_pipeline();
     // Recreate sort pipelines if needed (they're independent of swapchain)
     // (No-op if they already exist)
+    create_command_pool();
     create_framebuffers();
     create_command_buffers();
+    create_sync_objects();
+    swapchain_.framebuffer_resized = false;
 #if FLUID_HAS_IMGUI
     if (imgui_initialized_ && imgui_layer_ptr_)
     {
