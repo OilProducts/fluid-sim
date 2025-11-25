@@ -9,6 +9,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #if FLUID_HAS_IMGUI
 #include <imgui.h>
 #include <backends/imgui_impl_sdl3.h>
@@ -102,7 +103,12 @@ Mat4 mul(const Mat4& a, const Mat4& b)
 }
 }
 
-App::App(AppSettings settings) : settings_(std::move(settings)) {}
+App::App(AppSettings settings) : settings_(std::move(settings))
+{
+    target_fps_ = settings_.target_fps;
+    debug_log_duration_sec_ = settings_.debug_log_duration;
+    std::snprintf(debug_log_path_buf_.data(), debug_log_path_buf_.size(), "%s", settings_.debug_log_path.c_str());
+}
 
 App::~App()
 {
@@ -380,7 +386,8 @@ void App::update_camera(float real_dt, bool allow_keyboard, bool allow_mouse)
 void App::frame()
 {
     if (!vk_) return;
-    double now = SDL_GetTicks() / 1000.0;
+    double frame_start = SDL_GetTicks() / 1000.0;
+    double now = frame_start;
     float real_dt = static_cast<float>(now - last_time_seconds_);
     real_dt = std::min(real_dt, settings_.max_delta);
     last_time_seconds_ = now;
@@ -415,6 +422,7 @@ void App::frame()
         ImGui::Text("Particles: %u", vk_->particle_count());
         ImGui::Text("Swapchain: %u x %u", vk_->swapchain_extent().width, vk_->swapchain_extent().height);
         ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
+        ImGui::SliderFloat("Target FPS (0 = uncapped)", &target_fps_, 0.0f, 600.0f, target_fps_ < 1.0f ? "Uncapped" : "%.0f");
         ImGui::Checkbox("Paused", &paused_);
         if (ImGui::Button("Step"))
         {
@@ -464,17 +472,12 @@ void App::frame()
         {
             vk_->spawn_total_override() = 2;
             vk_->spawn_particles_per_axis() = 2;
-            vk_->set_debug_log_particles(true);
-            vk_->spawn_size() = 0.2f;
-            vk_->spawn_jitter() = 0.0f;
-            vk_->sim_pressure_mul() = 0.0f;
-            vk_->sim_near_pressure_mul() = 0.0f;
-            vk_->sim_viscosity_strength() = 0.0f;
-            vk_->sim_max_speed() = 1.0f;
-            vk_->sim_gravity() = -1.0f;
-            vk_->sim_time_scale() = 0.02f;
             vk_->respawn_particles(true);
+            std::string path(debug_log_path_buf_.data());
+            vk_->start_debug_log(path, debug_log_duration_sec_);
         }
+        ImGui::InputText("Debug log file", debug_log_path_buf_.data(), debug_log_path_buf_.size());
+        ImGui::SliderFloat("Debug log duration (s)", &debug_log_duration_sec_, 0.1f, 5.0f);
 
         ImGui::SeparatorText("Simulation");
         ImGui::SliderFloat("Smoothing Radius", &vk_->sim_smoothing_radius(), 0.05f, 0.4f);
@@ -511,13 +514,15 @@ void App::frame()
     float scaled_dt = sim_dt * vk_->sim_time_scale();
     if (steps == 0)
     {
-        vk_->draw_frame(clear_color, 0.0f, draw_data);
+        vk_->draw_frame(clear_color, 0.0f, draw_data, real_dt, true);
     }
     else
     {
         for (int i = 0; i < steps; ++i)
         {
-            vk_->draw_frame(clear_color, scaled_dt, draw_data);
+            bool log_this = (i == steps - 1);
+            float log_dt = log_this ? real_dt : -1.0f;
+            vk_->draw_frame(clear_color, scaled_dt, draw_data, log_dt, log_this);
         }
     }
     step_once_ = false;
@@ -526,15 +531,28 @@ void App::frame()
     float scaled_dt = sim_dt * vk_->sim_time_scale();
     if (steps == 0)
     {
-        vk_->draw_frame(clear_color, 0.0f);
+        vk_->draw_frame(clear_color, 0.0f, nullptr, real_dt, true);
     }
     else
     {
         for (int i = 0; i < steps; ++i)
         {
-            vk_->draw_frame(clear_color, scaled_dt);
+            bool log_this = (i == steps - 1);
+            float log_dt = log_this ? real_dt : -1.0f;
+            vk_->draw_frame(clear_color, scaled_dt, nullptr, log_dt, log_this);
         }
     }
     step_once_ = false;
 #endif
+
+    // Simple frame cap
+    if (target_fps_ > 0.0f)
+    {
+        float target_dt = 1.0f / target_fps_;
+        float elapsed = static_cast<float>((SDL_GetTicks() / 1000.0) - frame_start);
+        if (elapsed < target_dt)
+        {
+            SDL_Delay(static_cast<uint32_t>((target_dt - elapsed) * 1000.0f));
+        }
+    }
 }

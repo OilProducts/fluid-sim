@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 
 #if FLUID_HAS_IMGUI
 #include <imgui.h>
@@ -77,6 +78,15 @@ void VulkanContext::wait_idle()
     {
         vkDeviceWaitIdle(device_);
     }
+}
+
+void VulkanContext::start_debug_log(const std::string& path, float duration_seconds)
+{
+    debug_log_particles_ = true;
+    debug_log_time_remaining_ = std::max(0.0f, duration_seconds);
+    debug_log_elapsed_ = 0.0f;
+    debug_log_path_ = path;
+    debug_log_truncate_next_ = true;
 }
 
 void VulkanContext::cleanup()
@@ -687,6 +697,18 @@ uint32_t VulkanContext::find_memory_type(uint32_t type_filter, VkMemoryPropertyF
 bool VulkanContext::create_particle_buffer(uint32_t count)
 {
     particle_count_ = count;
+    // Choose a hash bucket count; use a simple power-of-two >= particle_count_ * 2 to reduce collisions.
+    auto next_pow2 = [](uint32_t v) {
+        v = v == 0 ? 1 : v;
+        v--;
+        v |= v >> 1;
+        v |= v >> 2;
+        v |= v >> 4;
+        v |= v >> 8;
+        v |= v >> 16;
+        return v + 1;
+    };
+    bucket_count_ = std::max<uint32_t>(next_pow2(particle_count_ * 2), 512u);
     spawn_config_.particles_per_axis = std::max(1, static_cast<int>(std::ceil(std::cbrt(static_cast<float>(count)))));
     spawn_config_.total_count = static_cast<int>(count);
     VkDeviceSize buffer_size = sizeof(float) * 4 * particle_count_; // vec4 per particle
@@ -811,7 +833,8 @@ bool VulkanContext::create_descriptor_pool_and_set()
     alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     alloc_info.descriptorPool = descriptor_pool_;
     alloc_info.descriptorSetCount = 2;
-    alloc_info.pSetLayouts = &descriptor_set_layout_;
+    VkDescriptorSetLayout layouts[2] = {descriptor_set_layout_, descriptor_set_layout_};
+    alloc_info.pSetLayouts = layouts;
 
     VkDescriptorSet sets[2]{};
     if (vkAllocateDescriptorSets(device_, &alloc_info, sets) != VK_SUCCESS)
@@ -1316,15 +1339,16 @@ bool VulkanContext::create_sort_buffers(uint32_t count)
         return true;
     };
 
-    VkDeviceSize keysSize = sizeof(uint32_t) * count;
-    if (!make_buf(counts_buffer_, counts_memory_, keysSize)) return false;
-    if (!make_buf(offsets_buffer_, offsets_memory_, keysSize)) return false;
-    if (!make_buf(sorted_keys_buffer_, sorted_keys_memory_, keysSize)) return false;
-    if (!make_buf(sorted_indices_buffer_, sorted_indices_memory_, keysSize)) return false;
-    if (!make_buf(index_buffer_, index_memory_, keysSize)) return false;
+    VkDeviceSize bucketSize = sizeof(uint32_t) * bucket_count_;
+    VkDeviceSize particleSize = sizeof(uint32_t) * count;
+    if (!make_buf(counts_buffer_, counts_memory_, bucketSize)) return false;
+    if (!make_buf(offsets_buffer_, offsets_memory_, bucketSize)) return false;
+    if (!make_buf(sorted_keys_buffer_, sorted_keys_memory_, particleSize)) return false;
+    if (!make_buf(sorted_indices_buffer_, sorted_indices_memory_, particleSize)) return false;
+    if (!make_buf(index_buffer_, index_memory_, particleSize)) return false;
 
-    // group sums sized to ceil(counts/ (2*256))
-    uint32_t groups = (count + 512 - 1) / 512;
+    // group sums sized to ceil(bucket_count_ / (2*256))
+    uint32_t groups = (bucket_count_ + 512 - 1) / 512;
     VkDeviceSize groupSize = sizeof(uint32_t) * groups;
     if (!make_buf(scan_group_sums_buffer_, scan_group_sums_memory_, groupSize)) return false;
 
@@ -1332,8 +1356,8 @@ bool VulkanContext::create_sort_buffers(uint32_t count)
     std::vector<uint32_t> indices(count);
     for (uint32_t i = 0; i < count; ++i) indices[i] = i;
     void* mapped = nullptr;
-    vkMapMemory(device_, index_memory_, 0, keysSize, 0, &mapped);
-    std::memcpy(mapped, indices.data(), keysSize);
+    vkMapMemory(device_, index_memory_, 0, particleSize, 0, &mapped);
+    std::memcpy(mapped, indices.data(), particleSize);
     vkUnmapMemory(device_, index_memory_);
 
     return true;
@@ -1928,7 +1952,7 @@ bool VulkanContext::create_count_sort_pipeline()
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push.offset = 0;
-    push.size = sizeof(uint32_t) * 2;
+    push.size = sizeof(uint32_t) * 5;
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2078,7 +2102,7 @@ bool VulkanContext::create_density_pipeline()
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push.offset = 0;
-    push.size = sizeof(float) * 3; // smoothingRadius, K2, K3
+    push.size = sizeof(float) * 3 + sizeof(uint32_t); // smoothingRadius, K2, K3, maxKey
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2128,7 +2152,7 @@ bool VulkanContext::create_pressure_pipeline()
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push.offset = 0;
-    push.size = sizeof(float) * 8; // params pack
+    push.size = sizeof(float) * 8 + sizeof(uint32_t); // params pack + maxKey
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2228,7 +2252,7 @@ bool VulkanContext::create_viscosity_pipeline()
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push.offset = 0;
-    push.size = sizeof(float) * 3; // smoothingRadius, viscosityStrength, dt
+    push.size = sizeof(float) * 3 + sizeof(uint32_t); // smoothingRadius, viscosityStrength, dt, maxKey
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2494,11 +2518,29 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
     float sim_dt = delta_time * sim_time_scale_;
     if (delta_time > 0.0f && sim_dt > 0.0f)
     {
+        uint32_t group_count = (particle_count_ + 255) / 256;
+        uint32_t sort_groups = (std::max(particle_count_, bucket_count_) + 255) / 256;
+
+        // --- External forces first (gravity) ---
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, external_pipeline_);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, external_pipeline_layout_, 0, 1, &descriptor_set_sim_, 0, nullptr);
+        struct { float dt; float gravity; } ext_pc{sim_dt, sim_gravity_};
+        vkCmdPushConstants(buffer, external_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ext_pc), &ext_pc);
+        vkCmdDispatch(buffer, group_count, 1, 1);
+
+        VkMemoryBarrier external_barrier{};
+        external_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        external_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        external_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &external_barrier, 0, nullptr, 0, nullptr);
+
         // --- Hash keys ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, hash_pipeline_);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, hash_pipeline_layout_, 0, 1, &hash_set_, 0, nullptr);
-        struct { float cell; uint32_t maxKey; } hash_pc{sim_smoothing_radius_, particle_count_};
-        uint32_t group_count = (particle_count_ + 255) / 256;
+        struct { float cell; uint32_t maxKey; } hash_pc{sim_smoothing_radius_, bucket_count_};
         vkCmdPushConstants(buffer, hash_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hash_pc), &hash_pc);
         vkCmdDispatch(buffer, group_count, 1, 1);
 
@@ -2511,40 +2553,112 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
         // --- Clear counts ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, count_sort_pipeline_);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, count_sort_pipeline_layout_, 0, 1, &count_sort_set_, 0, nullptr);
-        struct { uint32_t num; uint32_t pass; } sort_pc{particle_count_, 0};
+        struct { uint32_t num; uint32_t buckets; uint32_t pass; uint32_t offsBase; uint32_t countsBase; } sort_pc{
+            particle_count_, bucket_count_, 0, 0, 0};
         vkCmdPushConstants(buffer, count_sort_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sort_pc), &sort_pc);
-        vkCmdDispatch(buffer, group_count, 1, 1);
+        vkCmdDispatch(buffer, sort_groups, 1, 1);
+
+        VkMemoryBarrier clear_to_count{};
+        clear_to_count.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        clear_to_count.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        clear_to_count.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &clear_to_count, 0, nullptr, 0, nullptr);
 
         // --- Count ---
         sort_pc.pass = 1;
         vkCmdPushConstants(buffer, count_sort_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sort_pc), &sort_pc);
-        vkCmdDispatch(buffer, group_count, 1, 1);
+        vkCmdDispatch(buffer, sort_groups, 1, 1);
+
+        VkBufferMemoryBarrier count_to_offsets{};
+        count_to_offsets.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        count_to_offsets.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        count_to_offsets.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        count_to_offsets.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        count_to_offsets.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        count_to_offsets.buffer = counts_buffer_;
+        count_to_offsets.offset = 0;
+        count_to_offsets.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 1, &count_to_offsets, 0, nullptr);
 
         // --- Copy counts into offsets for scan ---
         VkBufferCopy copy_region{};
         copy_region.srcOffset = 0;
         copy_region.dstOffset = 0;
-        copy_region.size = sizeof(uint32_t) * particle_count_;
+        copy_region.size = sizeof(uint32_t) * bucket_count_;
         vkCmdCopyBuffer(buffer, counts_buffer_, offsets_buffer_, 1, &copy_region);
+
+        VkBufferMemoryBarrier offsets_to_scan{};
+        offsets_to_scan.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        offsets_to_scan.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        offsets_to_scan.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        offsets_to_scan.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        offsets_to_scan.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        offsets_to_scan.buffer = offsets_buffer_;
+        offsets_to_scan.offset = 0;
+        offsets_to_scan.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 1, &offsets_to_scan, 0, nullptr);
 
         // --- Scan offsets (block scan then combine) ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, scan_pipeline_);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, scan_pipeline_layout_, 0, 1, &scan_set_, 0, nullptr);
-        struct { uint32_t itemCount; uint32_t pass; } scan_pc{particle_count_, 0};
-        uint32_t scan_groups = (particle_count_ + 511) / 512;
+        struct { uint32_t itemCount; uint32_t pass; } scan_pc{bucket_count_, 0};
+        uint32_t scan_groups = (bucket_count_ + 511) / 512;
         vkCmdPushConstants(buffer, scan_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scan_pc), &scan_pc);
         vkCmdDispatch(buffer, scan_groups, 1, 1);
+
+        VkMemoryBarrier scan_block_barrier{};
+        scan_block_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        scan_block_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        scan_block_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &scan_block_barrier, 0, nullptr, 0, nullptr);
+
         // combine
         scan_pc.pass = 1;
         vkCmdPushConstants(buffer, scan_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scan_pc), &scan_pc);
         vkCmdDispatch(buffer, scan_groups, 1, 1);
 
-        // Copy offsets into counts to use as scatter counters (preserve offsets for neighbour lookup)
-        VkBufferCopy copy_prefix{};
-        copy_prefix.srcOffset = 0;
-        copy_prefix.dstOffset = 0;
-        copy_prefix.size = sizeof(uint32_t) * particle_count_;
-        vkCmdCopyBuffer(buffer, offsets_buffer_, counts_buffer_, 1, &copy_prefix);
+        // Make scanned offsets visible to scatter
+        VkBufferMemoryBarrier offsets_ready{};
+        offsets_ready.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        offsets_ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        offsets_ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        offsets_ready.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        offsets_ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        offsets_ready.buffer = offsets_buffer_;
+        offsets_ready.offset = 0;
+        offsets_ready.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 1, &offsets_ready, 0, nullptr);
+
+        // Reset counts to zero before scatter; offsets hold prefix sums
+        vkCmdFillBuffer(buffer, counts_buffer_, 0, VK_WHOLE_SIZE, 0);
+        VkBufferMemoryBarrier counts_zeroed{};
+        counts_zeroed.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        counts_zeroed.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        counts_zeroed.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        counts_zeroed.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        counts_zeroed.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        counts_zeroed.buffer = counts_buffer_;
+        counts_zeroed.offset = 0;
+        counts_zeroed.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 1, &counts_zeroed, 0, nullptr);
 
         // --- Scatter ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, count_sort_pipeline_);
@@ -2552,10 +2666,24 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
         vkCmdPushConstants(buffer, count_sort_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sort_pc), &sort_pc);
         vkCmdDispatch(buffer, group_count, 1, 1);
 
-        // --- CopyBack ---
-        sort_pc.pass = 3;
-        vkCmdPushConstants(buffer, count_sort_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sort_pc), &sort_pc);
-        vkCmdDispatch(buffer, group_count, 1, 1);
+        VkBufferMemoryBarrier scatter_out_barrier{};
+        scatter_out_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        scatter_out_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        scatter_out_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        scatter_out_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        scatter_out_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        scatter_out_barrier.buffer = sorted_indices_buffer_;
+        scatter_out_barrier.offset = 0;
+        scatter_out_barrier.size = VK_WHOLE_SIZE;
+        VkBufferMemoryBarrier scatter_out_barrier2 = scatter_out_barrier;
+        scatter_out_barrier2.buffer = sorted_keys_buffer_;
+        VkBufferMemoryBarrier scatter_out_barrier3 = scatter_out_barrier;
+        scatter_out_barrier3.buffer = counts_buffer_; // counts now hold post-scatter counters
+        VkBufferMemoryBarrier barriers[] = {scatter_out_barrier, scatter_out_barrier2, scatter_out_barrier3};
+        vkCmdPipelineBarrier(buffer,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 3, barriers, 0, nullptr);
 
         // --- Reorder positions ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, reorder_pipeline_);
@@ -2577,8 +2705,12 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, density_pipeline_);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, density_pipeline_layout_, 0, 1, &density_set_, 0, nullptr);
         float r = sim_smoothing_radius_;
-        float density_pc[3] = {r, 15.0f / (2 * 3.1415926f * pow(r, 5)), 15.0f / (3.1415926f * pow(r, 6))};
-        vkCmdPushConstants(buffer, density_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(density_pc), density_pc);
+        struct { float r; float k2; float k3; uint32_t maxKey; } density_pc{
+            r,
+            static_cast<float>(15.0f / (2 * 3.1415926f * std::pow(r, 5))),
+            static_cast<float>(15.0f / (3.1415926f * std::pow(r, 6))),
+            bucket_count_};
+        vkCmdPushConstants(buffer, density_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(density_pc), &density_pc);
         vkCmdDispatch(buffer, group_count, 1, 1);
 
         VkMemoryBarrier dens_barrier{};
@@ -2590,10 +2722,11 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
         // --- Pressure ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pressure_pipeline_);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pressure_pipeline_layout_, 0, 1, &pressure_set_, 0, nullptr);
-        struct { float smoothingRadius, targetDensity, pressureMul, nearPressureMul, dt, collisionDamp, K2grad, K3grad; } press_pc{
+        struct { float smoothingRadius, targetDensity, pressureMul, nearPressureMul, dt, collisionDamp, K2grad, K3grad; uint32_t maxKey; } press_pc{
             sim_smoothing_radius_, sim_target_density_, sim_pressure_mul_, sim_near_pressure_mul_, sim_dt, sim_collision_damping_,
-            15.0f / (3.1415926f * pow(sim_smoothing_radius_, 5)), 45.0f / (3.1415926f * pow(sim_smoothing_radius_, 6))
-        };
+            static_cast<float>(15.0f / (3.1415926f * std::pow(sim_smoothing_radius_, 5))),
+            static_cast<float>(45.0f / (3.1415926f * std::pow(sim_smoothing_radius_, 6))),
+            bucket_count_};
         vkCmdPushConstants(buffer, pressure_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(press_pc), &press_pc);
         vkCmdDispatch(buffer, group_count, 1, 1);
 
@@ -2611,7 +2744,7 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
 
             vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, viscosity_pipeline_);
             vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, viscosity_pipeline_layout_, 0, 1, &pressure_set_, 0, nullptr);
-            struct { float smoothingRadius; float viscosityStrength; float dt; } visc_pc{sim_smoothing_radius_, sim_viscosity_strength_, sim_dt};
+            struct { float smoothingRadius; float viscosityStrength; float dt; uint32_t maxKey; } visc_pc{sim_smoothing_radius_, sim_viscosity_strength_, sim_dt, bucket_count_};
             vkCmdPushConstants(buffer, viscosity_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(visc_pc), &visc_pc);
             vkCmdDispatch(buffer, group_count, 1, 1);
         }
@@ -2637,13 +2770,6 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
         vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                              0, 1, &barrier_reorder2, 0, nullptr, 0, nullptr);
-
-        // --- External forces ---
-        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, external_pipeline_);
-    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, external_pipeline_layout_, 0, 1, &descriptor_set_sim_, 0, nullptr);
-        struct { float dt; float gravity; } ext_pc{sim_dt, sim_gravity_};
-        vkCmdPushConstants(buffer, external_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ext_pc), &ext_pc);
-        vkCmdDispatch(buffer, group_count, 1, 1);
 
         // --- Integrate positions with collisions ---
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, integrate_pipeline_);
@@ -2717,30 +2843,121 @@ void VulkanContext::record_command_buffer(VkCommandBuffer buffer, uint32_t image
     vkEndCommandBuffer(buffer);
 }
 
-void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta_time, ImDrawData* imgui_draw)
+void VulkanContext::draw_frame(const VkClearColorValue& clear_color, float delta_time, ImDrawData* imgui_draw, float real_delta_time, bool log_this_frame)
 {
+    float log_dt = (log_this_frame && real_delta_time > 0.0f) ? real_delta_time : -1.0f;
     vkWaitForFences(device_, 1, &in_flight_fence_, VK_TRUE, UINT64_MAX);
     vkResetFences(device_, 1, &in_flight_fence_);
 
-    if (debug_log_particles_ && particle_count_ <= 2 && delta_time > 0.0f)
+    if (log_dt > 0.0f && debug_log_particles_ && debug_log_time_remaining_ > 0.0f && particle_count_ <= 2 && delta_time > 0.0f)
     {
-        auto dump_buf = [&](VkDeviceMemory mem, const char* label) {
-            void* mapped = nullptr;
-            if (vkMapMemory(device_, mem, 0, particle_count_ * 4 * sizeof(float), 0, &mapped) == VK_SUCCESS)
+        debug_log_time_remaining_ = std::max(0.0f, debug_log_time_remaining_ - log_dt);
+        debug_log_elapsed_ += log_dt;
+        std::ios_base::openmode mode = debug_log_truncate_next_ ? std::ios::trunc : std::ios::app;
+        debug_log_truncate_next_ = false;
+        std::ofstream log(debug_log_path_, mode);
+        if (!log)
+        {
+            std::cerr << "Failed to open debug log file: " << debug_log_path_ << "\n";
+            debug_log_particles_ = false;
+        }
+        else
+        {
+            if (debug_log_truncate_next_)
             {
-                const float* f = static_cast<const float*>(mapped);
-                for (uint32_t i = 0; i < particle_count_; ++i)
-                {
-                    std::cerr.setf(std::ios::fixed);
-                    std::cerr << std::setprecision(8)
-                              << label << " p" << i << ": (" << f[i * 4 + 0] << ", " << f[i * 4 + 1] << ", " << f[i * 4 + 2] << ")\n";
-                }
-                vkUnmapMemory(device_, mem);
+                // Initialize sorted buffers with a CPU sentinel to verify visibility
+                auto write_sentinel = [&](VkDeviceMemory mem) {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(device_, mem, 0, particle_count_ * sizeof(uint32_t), 0, &mapped) == VK_SUCCESS)
+                    {
+                        uint32_t* u = static_cast<uint32_t*>(mapped);
+                        for (uint32_t i = 0; i < particle_count_; ++i) u[i] = 0xCAFEBABEu;
+                        vkUnmapMemory(device_, mem);
+                    }
+                };
+                write_sentinel(sorted_keys_memory_);
+                write_sentinel(sorted_indices_memory_);
             }
-        };
-        dump_buf(reordered_positions_memory_, "[pos]");
-        dump_buf(reordered_velocities_memory_, "[vel]");
-        std::cerr << "---\n";
+            auto dump_buf = [&](VkDeviceMemory mem, const char* label, uint32_t stride = 4) {
+                void* mapped = nullptr;
+                if (vkMapMemory(device_, mem, 0, particle_count_ * 4 * sizeof(float), 0, &mapped) == VK_SUCCESS)
+                {
+                    const float* f = static_cast<const float*>(mapped);
+                    for (uint32_t i = 0; i < particle_count_; ++i)
+                    {
+                        log.setf(std::ios::fixed);
+                        log << std::setprecision(8)
+                            << label << " p" << i << ": (" << f[i * stride + 0] << ", " << f[i * stride + 1] << ", " << f[i * stride + 2] << ")\n";
+                    }
+                    vkUnmapMemory(device_, mem);
+                }
+            };
+            log << "t=" << debug_log_elapsed_
+                << " sim_dt=" << delta_time
+                << " real_dt=" << log_dt
+                << " count=" << particle_count_
+                << " gravity=" << sim_gravity_
+                << " time_scale=" << sim_time_scale_
+                << "\n";
+            dump_buf(particle_buffer_memory_, "[pos_canon]");
+            dump_buf(velocity_buffer_memory_, "[vel_canon]");
+            dump_buf(reordered_positions_memory_, "[pos_sorted]");
+            dump_buf(reordered_velocities_memory_, "[vel_sorted]");
+            if (debug_log_buffers_)
+            {
+                auto dump_uints = [&](VkDeviceMemory mem, const char* label, uint32_t max) {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(device_, mem, 0, max * sizeof(uint32_t), 0, &mapped) == VK_SUCCESS)
+                    {
+                        const uint32_t* u = static_cast<const uint32_t*>(mapped);
+                        log << label;
+                        for (uint32_t i = 0; i < max; ++i)
+                        {
+                            log << (i == 0 ? " " : ",") << u[i];
+                        }
+                        log << "\n";
+                        vkUnmapMemory(device_, mem);
+                    }
+                };
+                dump_uints(hash_keys_memory_, "[hash_keys]", particle_count_);
+                dump_uints(sorted_keys_memory_, "[sorted_keys]", particle_count_);
+                dump_uints(sorted_indices_memory_, "[sorted_indices]", particle_count_);
+                // Log first few buckets and also buckets for current keys if available
+                uint32_t bucket_dump = std::min<uint32_t>(bucket_count_, 8);
+                dump_uints(offsets_memory_, "[offsets_head]", bucket_dump);
+                dump_uints(counts_memory_, "[counts_head]", bucket_dump);
+                // Log specific buckets for the two particles to see offsets/counts at their keys
+                uint32_t keyA = 0, keyB = 0;
+                {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(device_, hash_keys_memory_, 0, particle_count_ * sizeof(uint32_t), 0, &mapped) == VK_SUCCESS)
+                    {
+                        const uint32_t* u = static_cast<const uint32_t*>(mapped);
+                        if (particle_count_ > 0) keyA = u[0];
+                        if (particle_count_ > 1) keyB = u[1];
+                        vkUnmapMemory(device_, hash_keys_memory_);
+                    }
+                }
+                auto dump_bucket = [&](VkDeviceMemory mem, const char* label, uint32_t idx) {
+                    void* mapped = nullptr;
+                    if (vkMapMemory(device_, mem, idx * sizeof(uint32_t), sizeof(uint32_t), 0, &mapped) == VK_SUCCESS)
+                    {
+                        uint32_t val = *static_cast<const uint32_t*>(mapped);
+                        log << label << "[" << idx << "] " << val << "\n";
+                        vkUnmapMemory(device_, mem);
+                    }
+                };
+                dump_bucket(offsets_memory_, "[offsets_at_key0]", keyA);
+                dump_bucket(offsets_memory_, "[offsets_at_key1]", keyB);
+                dump_bucket(counts_memory_, "[counts_at_key0]", keyA);
+                dump_bucket(counts_memory_, "[counts_at_key1]", keyB);
+            }
+            log << "---\n";
+        }
+        if (debug_log_time_remaining_ <= 0.0f)
+        {
+            debug_log_particles_ = false;
+        }
     }
 
     uint32_t image_index = 0;

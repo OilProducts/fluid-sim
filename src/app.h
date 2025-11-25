@@ -17,6 +17,9 @@ struct AppSettings
     bool enable_imgui = true;
     float fixed_delta = 1.0f / 300.0f;
     float max_delta = 1.0f / 120.0f;
+    float target_fps = 120.0f; // 0 = uncapped
+    std::string debug_log_path = "particle_debug.log";
+    float debug_log_duration = 1.0f;
 };
 
 class VulkanContext;
@@ -52,6 +55,9 @@ private:
     bool paused_ = false;
     bool step_once_ = false;
     float sim_time_accum_ = 0.0f;
+    float target_fps_ = 120.0f;
+    float debug_log_duration_sec_ = 1.0f;
+    std::array<char, 256> debug_log_path_buf_{};
     // Camera
     std::array<float, 3> camera_pos_ = {0.0f, 0.25f, 2.5f};
     float camera_yaw_deg_ = -90.0f;

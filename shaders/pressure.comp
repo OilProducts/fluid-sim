@@ -20,6 +20,7 @@ layout(push_constant) uniform Params
     float collisionDamping;
     float K_SpikyPow2Grad;
     float K_SpikyPow3Grad;
+    uint maxKey;
 } pc;
 
 vec3 cell_from_pos(vec3 p, float radius)
@@ -92,7 +93,7 @@ void main()
             for (int dx = -1; dx <= 1; ++dx)
             {
                 ivec3 cell = originCell + ivec3(dx, dy, dz);
-                uint h = hash3D(cell, uint(keys.length()));
+                uint h = hash3D(cell, pc.maxKey);
                 uint start = offsets[h];
                 uint idx = start;
                 while (idx < keys.length() && keys[idx] == h)

@@ -74,9 +74,21 @@ void main()
     }
     else if (pc.pass == 1)
     {
+        // Add prefix sum of all prior workgroup totals to this block
+        if (threadLocal == 0)
+        {
+            uint base = 0;
+            for (uint g = 0; g < group; ++g)
+            {
+                base += groupSums[g];
+            }
+            Temp[0] = base; // broadcast via shared memory
+        }
+        barrier();
+        uint addend = Temp[0];
         uint globalA2 = threadGlobal * 2 + 0;
         uint globalB2 = threadGlobal * 2 + 1;
-        if (globalA2 < pc.itemCount) elements[globalA2] += groupSums[group];
-        if (globalB2 < pc.itemCount) elements[globalB2] += groupSums[group];
+        if (globalA2 < pc.itemCount) elements[globalA2] += addend;
+        if (globalB2 < pc.itemCount) elements[globalB2] += addend;
     }
 }

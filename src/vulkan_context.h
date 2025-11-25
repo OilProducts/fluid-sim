@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 #include <array>
+#include <string>
 #include <vulkan/vulkan.h>
 
 struct ImDrawData;
@@ -32,7 +33,7 @@ public:
     ~VulkanContext() = default;
 
     bool init(SDL_Window* window);
-    void draw_frame(const VkClearColorValue& clear_color, float delta_time, struct ImDrawData* imgui_draw = nullptr);
+    void draw_frame(const VkClearColorValue& clear_color, float delta_time, struct ImDrawData* imgui_draw = nullptr, float real_delta_time = -1.0f, bool log_this_frame = true);
     void wait_idle();
     void cleanup();
     void on_resize(uint32_t width, uint32_t height);
@@ -40,6 +41,7 @@ public:
     void reset_simulation();
     bool respawn_particles(bool force_recreate = false);
     void set_debug_log_particles(bool enabled) { debug_log_particles_ = enabled; }
+    void start_debug_log(const std::string& path, float duration_seconds);
     // Spawn controls
     int& spawn_particles_per_axis() { return spawn_config_.particles_per_axis; }
     float& spawn_size() { return spawn_config_.size; }
@@ -224,6 +226,7 @@ private:
     VkDeviceMemory particle_buffer_memory_ = VK_NULL_HANDLE;
     VkBuffer velocity_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory velocity_buffer_memory_ = VK_NULL_HANDLE;
+    uint32_t bucket_count_ = 0;
     VkBuffer hash_keys_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory hash_keys_memory_ = VK_NULL_HANDLE;
     VkBuffer counts_buffer_ = VK_NULL_HANDLE;        // histogram
@@ -256,6 +259,11 @@ private:
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> command_buffers_;
     bool debug_log_particles_ = false;
+    bool debug_log_truncate_next_ = false;
+    float debug_log_time_remaining_ = 0.0f;
+    float debug_log_elapsed_ = 0.0f;
+    std::string debug_log_path_ = "particle_debug.log";
+    bool debug_log_buffers_ = true;
 
     VkSemaphore image_available_semaphore_ = VK_NULL_HANDLE;
     VkSemaphore render_finished_semaphore_ = VK_NULL_HANDLE;
